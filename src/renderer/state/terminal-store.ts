@@ -22,6 +22,7 @@ import type { CopilotSessionSummary } from '../../shared/copilot-types';
 import type { DiffMode } from '../../shared/diff-types';
 import type { RepoWorktrees } from '../../shared/worktree-types';
 import { getAllTerminals, getTerminalEntry, getCurrentInputLine } from '../terminal-registry';
+import { dropTerminalBuffer } from '../terminal-buffer-cache';
 import { confirmDialog } from '../components/AppDialog';
 import { dropComposerDraft, updateComposerDrafts } from '../utils/prompt-composer';
 
@@ -1548,6 +1549,8 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     const newTerminals = new Map(terminals);
     newTerminals.delete(id);
     newTerminals.set(newId, replacement);
+    // Old pane id is retired - drop its cached buffer snapshot.
+    dropTerminalBuffer(id);
 
     // Swap the leaf id in the active layout tree.
     let newRoot = layout.tilingRoot;
@@ -1632,6 +1635,8 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
 
     const newTerminals = new Map(terminals);
     newTerminals.delete(id);
+    // Pane is gone for good - release its cached buffer snapshot.
+    dropTerminalBuffer(id);
 
     // Drop any prompt-composer draft for this pane so its memory doesn't
     // outlive the terminal, and close the composer if it was targeting us.
@@ -3854,7 +3859,11 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     }
     // Strip the terminals from the map.
     const newTerminals = new Map(terminals);
-    for (const tid of terminalIdsToClose) newTerminals.delete(tid);
+    for (const tid of terminalIdsToClose) {
+      newTerminals.delete(tid);
+      // Panes gone with the workspace - release their cached buffers.
+      dropTerminalBuffer(tid);
+    }
     set({
       workspaces: newWorkspaces,
       activeWorkspaceId: newActive,

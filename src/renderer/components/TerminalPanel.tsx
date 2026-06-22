@@ -7,7 +7,7 @@ import { SerializeAddon } from '@xterm/addon-serialize';
 import { useTerminalStore, TAB_COLORS, computeTabTint, findSessionById, getSessionProvider } from '../state/terminal-store';
 import { registerTerminal, unregisterTerminal, getTerminalEntry } from '../terminal-registry';
 import { MOUSE_RESET_SEQUENCE } from '../utils/terminal-recover';
-import { saveTerminalBuffer, popTerminalBuffer } from '../terminal-buffer-cache';
+import { saveTerminalBuffer, popTerminalBuffer, markMountedReturningSeen } from '../terminal-buffer-cache';
 import { isMac, formatKeyForPlatform } from '../utils/platform';
 import { runJumpToPromptSearch } from '../utils/jump-to-prompt';
 import { prepareClipboardPaste, resolveClipboardPaste } from '../utils/paste';
@@ -1480,11 +1480,38 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId, floatTitleBar
     // grid rebuild). Write the serialized content before fitting so the
     // buffer is populated at its original dimensions first.
     const savedBuffer = popTerminalBuffer(terminalId);
+    // True only on a genuine remount (e.g. workspace switch), not first mount /
+    // fresh pane - both also have an empty cache. Gates the post-restore nudge.
+    const isRemount = markMountedReturningSeen(terminalId);
     if (savedBuffer) {
       try {
         term.resize(savedBuffer.cols, savedBuffer.rows);
       } catch { /* container may constrain size */ }
       term.write(savedBuffer.serialized);
+      // Serialize doesn't reliably restore mouse state; replay tracking + SGR
+      // encoding or scroll stays dead after remount.
+      switch (savedBuffer.mouseTracking) {
+        case 'x10': term.write('\x1b[?9h'); break;
+        case 'vt200': term.write('\x1b[?1000h'); break;
+        case 'drag': term.write('\x1b[?1002h'); break;
+        case 'any': term.write('\x1b[?1003h'); break;
+      }
+      if (savedBuffer.mouseEncoding === 'SGR') {
+        term.write('\x1b[?1006h');
+      } else if (savedBuffer.mouseEncoding === 'SGR_PIXELS') {
+        term.write('\x1b[?1016h');
+      }
+      // TEMP DIAG (dead-scroll-after-switch): saved vs live mouse state.
+      try {
+        window.terminalAPI.diagLog('restore:mouse', {
+          id: terminalId,
+          savedTracking: savedBuffer.mouseTracking,
+          savedEnc: savedBuffer.mouseEncoding,
+          liveTracking: term.modes.mouseTrackingMode,
+          bufType: term.buffer.active.type,
+          baseY: term.buffer.active.baseY,
+        });
+      } catch { /* diag best-effort */ }
     }
 
     // Initial fit
@@ -1492,6 +1519,24 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId, floatTitleBar
       try {
         fitAddon.fit();
         syncViewportScrollArea(term);
+        // Cache-miss remount of a live AI pane (e.g. >2MB buffer skipped on
+        // save): fresh xterm comes up with mouse mode reset and the TUI never
+        // re-sends it. Nudge PTY size (shrink a row, restore next frame) so the
+        // TUI repaints and re-asserts SGR mouse mode. Gated to isRemount so it
+        // never fires on startup / fresh panes.
+        if (isRemount && !savedBuffer) {
+          const inst = useTerminalStore.getState().terminals.get(terminalId);
+          const isAiPane = !!(inst?.aiSessionId || inst?.aiProcessKind);
+          if (isAiPane) {
+            const { cols, rows } = term;
+            if (rows > 1) {
+              window.terminalAPI.resizePty(terminalId, cols, rows - 1);
+              requestAnimationFrame(() => {
+                try { window.terminalAPI.resizePty(terminalId, cols, rows); } catch { /* disposed */ }
+              });
+            }
+          }
+        }
       } catch {
         // Container may not be sized yet
       }
@@ -1621,6 +1666,22 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId, floatTitleBar
     wheelRecoveryEl?.addEventListener('wheel', wheelClampHandler, { passive: true });
     wheelRecoveryEl?.addEventListener('dblclick', manualSyncHandler);
 
+    // TEMP DIAG (dead-scroll-after-switch): throttle timestamp for wheel logs.
+    let lastWheelDiagAt = 0;
+
+    // TEMP DIAG (new-workspace-locked-scroll): if an id shows here but never in
+    // wheel:decision when scrolled, the wheel event isn't reaching xterm.
+    try {
+      const diagInst = useTerminalStore.getState().terminals.get(terminalId);
+      window.terminalAPI.diagLog('wheel:attach', {
+        id: terminalId,
+        isRemount,
+        hadSavedBuffer: !!savedBuffer,
+        ai: !!(diagInst?.aiSessionId || diagInst?.aiProcessKind),
+        hasContainer: !!wheelRecoveryEl,
+      });
+    } catch { /* diag best-effort */ }
+
     // GH #117 + TASK-179: when a TUI (Copilot CLI, Claude Code, fzf inline)
     // enables xterm mouse tracking, xterm normally encodes wheel events as
     // mouse-button reports and forwards them to the PTY child instead of
@@ -1655,6 +1716,23 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId, floatTitleBar
       // so the user navigates xterm's buffer.
       const tracking = term.modes.mouseTrackingMode;
       const buf = term.buffer.active;
+      // TEMP DIAG (dead-scroll-after-switch): throttled wheel-decision state.
+      const nowDiag = Date.now();
+      if (nowDiag - lastWheelDiagAt > 200) {
+        lastWheelDiagAt = nowDiag;
+        try {
+          const enc = (term as unknown as { _core?: { coreMouseService?: { activeEncoding?: string } } })
+            ._core?.coreMouseService?.activeEncoding;
+          window.terminalAPI.diagLog('wheel:decision', {
+            id: terminalId,
+            tracking,
+            baseY: buf.baseY,
+            bufType: buf.type,
+            enc,
+            forward: tracking !== 'none' && buf.baseY === 0,
+          });
+        } catch { /* diag best-effort */ }
+      }
       if (tracking !== 'none' && buf.baseY === 0) {
         // Let xterm's native handler forward the wheel as a mouse-
         // button report. xterm WON'T scroll its own viewport because
@@ -2613,10 +2691,19 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId, floatTitleBar
       }
       promptDecorations.clear();
       decoratedLineKeys.clear();
-      // Save buffer before dispose so a remount can restore it
+      // Save buffer (and active mouse state) before dispose so a remount can
+      // restore both the tracking protocol and the SGR encoding. mouseTracking
+      // is the public xterm API; coreMouseService is an internal, read it
+      // defensively.
       try {
         const serialized = serializeAddon.serialize();
-        saveTerminalBuffer(terminalId, serialized, term.cols, term.rows);
+        const mouseTracking = term.modes.mouseTrackingMode;
+        let mouseEncoding: string | undefined;
+        try {
+          mouseEncoding = (term as unknown as { _core?: { coreMouseService?: { activeEncoding?: string } } })
+            ._core?.coreMouseService?.activeEncoding;
+        } catch { /* internal shape changed */ }
+        saveTerminalBuffer(terminalId, serialized, term.cols, term.rows, mouseTracking, mouseEncoding);
       } catch (e) {
         console.warn('[tmax] Failed to serialize terminal buffer:', terminalId, e);
       }

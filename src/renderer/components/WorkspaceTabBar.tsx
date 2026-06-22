@@ -73,6 +73,13 @@ const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
           e.preventDefault();
           onMiddleClick();
         }
+        // Prevent left-click from moving DOM focus to this <div>, which would
+        // steal focus from the xterm textarea and leave the terminal unresponsive
+        // after workspace switch (cursor stuck at bottom-left of tabs, no scroll).
+        // Skip when renaming so the input can receive focus normally.
+        if (e.button === 0 && !isRenaming) {
+          e.preventDefault();
+        }
       }}
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
